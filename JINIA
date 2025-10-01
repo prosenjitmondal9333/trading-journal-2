@@ -1,0 +1,415 @@
+echo "# trading-journal-2" >> README.md
+git init
+git add README.md
+git commit -m "first commit"
+git branch -M main
+git remote add origin https://github.com/prosenjitmondal9333/trading-journal-2.git
+git push -u origin main
+import React, { useState, useEffect, useMemo } from "react";
+import { LineChart, Line, XAxis, YAxis, Tooltip, CartesianGrid, ResponsiveContainer, PieChart, Pie, Cell, Legend } from "recharts";
+
+// Trading Journal (single-file React app)
+// Updated to support multiple entry/exit legs per trade (scale-ins / scale-outs)
+// Tailwind is assumed for basic styling in host project (optional).
+
+export default function App() {
+  const STORAGE_KEY = "trading_journal_trades_v2";
+
+  const [trades, setTrades] = useState(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      return raw ? JSON.parse(raw) : sampleData();
+    } catch (e) {
+      console.error(e);
+      return sampleData();
+    }
+  });
+
+  const [form, setForm] = useState(emptyForm());
+  const [filter, setFilter] = useState({ ticker: "", from: "", to: "" });
+  const [query, setQuery] = useState("");
+  const [editingId, setEditingId] = useState(null);
+
+  useEffect(() => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(trades));
+  }, [trades]);
+
+  const stats = useMemo(() => computeStats(trades), [trades]);
+
+  const filtered = trades
+    .filter(t => (filter.ticker ? t.ticker.toLowerCase().includes(filter.ticker.toLowerCase()) : true))
+    .filter(t => (filter.from ? new Date(t.date) >= new Date(filter.from) : true))
+    .filter(t => (filter.to ? new Date(t.date) <= new Date(filter.to) : true))
+    .filter(t => (query ? (t.ticker + t.notes + t.category).toLowerCase().includes(query.toLowerCase()) : true))
+    .sort((a,b) => new Date(b.date) - new Date(a.date));
+
+  function addOrUpdateTrade(e){
+    e && e.preventDefault();
+    const trade = deepClone(form);
+    trade.id = editingId || `t_${Date.now()}`;
+    // ensure numeric fields
+    trade.legs = (trade.legs || []).map(leg => ({ entry: Number(leg.entry)||0, exit: Number(leg.exit)||0, qty: Number(leg.qty)||0, note: leg.note||"" }));
+    trade.pnl = computePnl(trade);
+    trade.rr = computeRR(trade);
+    trade.rating = autoRate(trade);
+
+    if (editingId) {
+      setTrades(prev => prev.map(p => (p.id === editingId ? trade : p)));
+      setEditingId(null);
+    } else {
+      setTrades(prev => [trade, ...prev]);
+    }
+    setForm(emptyForm());
+  }
+
+  function editTrade(t){
+    setForm(deepClone(t));
+    setEditingId(t.id);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function deleteTrade(id){
+    if(!confirm("Delete this trade?")) return;
+    setTrades(prev => prev.filter(t => t.id !== id));
+  }
+
+  function addLeg(){
+    setForm(f => ({ ...f, legs: [...f.legs, { entry: 0, exit: 0, qty: 0, note: "" }] }));
+  }
+
+  function removeLeg(i){
+    setForm(f => ({ ...f, legs: f.legs.filter((_,idx)=>idx!==i) }));
+  }
+
+  function updateLeg(i, key, value){
+    setForm(f => {
+      const legs = f.legs.map((l,idx)=> idx===i ? { ...l, [key]: value } : l );
+      return { ...f, legs };
+    });
+  }
+
+  function clearAll(){
+    if(!confirm("Clear entire journal? This will delete all trades.")) return;
+    setTrades([]);
+  }
+
+  function exportCSV(){
+    const header = ["id","date","ticker","side","legs","pnl","rr","rating","notes","category"];
+    const rows = [header.join(",")].concat(trades.map(t => header.map(h => safeCSV(t[h])).join(","))).join("
+");
+    const blob = new Blob([rows], { type: "text/csv" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `trading_journal_${new Date().toISOString().slice(0,10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function importCSV(file){
+    const reader = new FileReader();
+    reader.onload = () => {
+      try{
+        const text = reader.result;
+        const lines = text.split(/
+?
+/).filter(Boolean);
+        const header = lines.shift().split(",").map(h => h.trim());
+        const imported = lines.map(line => {
+          const cols = parseCSVLine(line);
+          const obj = {};
+          header.forEach((h,i)=> obj[h]=cols[i]);
+          return {
+            id: obj.id || `t_${Date.now()}_${Math.random()}`,
+            date: obj.date || new Date().toISOString().slice(0,10),
+            ticker: obj.ticker || "",
+            side: obj.side || "Buy",
+            legs: obj.legs ? JSON.parse(obj.legs) : [],
+            pnl: Number(obj.pnl) || 0,
+            rr: Number(obj.rr) || 0,
+            rating: obj.rating || "",
+            notes: obj.notes || "",
+            category: obj.category || "",
+          };
+        });
+        setTrades(prev => [...imported, ...prev]);
+        alert(`Imported ${imported.length} trades`);
+      }catch(err){
+        console.error(err);
+        alert("Failed to import CSV (bad format)");
+      }
+    };
+    reader.readAsText(file);
+  }
+
+  return (
+    <div className="p-6 max-w-6xl mx-auto">
+      <header className="mb-6">
+        <h1 className="text-3xl font-bold mb-1">Trading Journal (multi-leg)</h1>
+        <p className="text-sm text-slate-500">Supports multiple entries/exits per trade (scale-ins / scale-outs). Save in browser, export CSV for backup.</p>
+      </header>
+
+      <form onSubmit={addOrUpdateTrade} className="bg-white p-4 rounded-2xl shadow mb-6">
+        <div className="grid md:grid-cols-3 gap-4">
+          <div className="col-span-2 space-y-2">
+            <div className="flex gap-2">
+              <input required value={form.date} onChange={e=>setForm({...form,date:e.target.value})} type="date" className="flex-1 p-2 rounded border" />
+              <input required placeholder="Ticker (e.g. TCS)" value={form.ticker} onChange={e=>setForm({...form,ticker:e.target.value.toUpperCase()})} className="w-32 p-2 rounded border" />
+              <select value={form.side} onChange={e=>setForm({...form,side:e.target.value})} className="p-2 rounded border">
+                <option>Buy</option>
+                <option>Sell</option>
+              </select>
+            </div>
+
+            <div className="text-sm text-slate-600">Legs (each row = a matched entry & exit for a partial quantity). Add extra rows to represent partial fills.</div>
+
+            <div className="space-y-2 mt-2">
+              {form.legs.map((leg, i) => (
+                <div key={i} className="flex gap-2 items-center">
+                  <input type="number" step="0.01" value={leg.entry} onChange={e=>updateLeg(i,'entry',e.target.value)} placeholder="Entry" className="p-2 rounded border w-28" />
+                  <input type="number" step="0.01" value={leg.exit} onChange={e=>updateLeg(i,'exit',e.target.value)} placeholder="Exit" className="p-2 rounded border w-28" />
+                  <input type="number" value={leg.qty} onChange={e=>updateLeg(i,'qty',e.target.value)} placeholder="Qty" className="p-2 rounded border w-24" />
+                  <input value={leg.note} onChange={e=>updateLeg(i,'note',e.target.value)} placeholder="Leg note" className="p-2 rounded border flex-1" />
+                  <div className="text-sm">P&L: <strong>{legPnl(form.side, leg).toFixed(2)}</strong></div>
+                  <button type="button" onClick={()=>removeLeg(i)} className="px-3 py-1 rounded border text-red-600">Remove</button>
+                </div>
+              ))}
+
+              <div>
+                <button type="button" onClick={addLeg} className="px-3 py-2 rounded-2xl border">+ Add leg</button>
+              </div>
+            </div>
+
+            <input placeholder="Category (Intraday / Swing / Positional)" value={form.category} onChange={e=>setForm({...form,category:e.target.value})} className="p-2 rounded border w-full mt-3" />
+
+            <textarea placeholder="Notes: strategy / setup / mistakes" value={form.notes} onChange={e=>setForm({...form,notes:e.target.value})} className="p-2 rounded border w-full h-24 mt-2" />
+
+            <div className="flex gap-2 mt-2">
+              <button type="submit" className="px-4 py-2 rounded-2xl shadow bg-sky-600 text-white">{editingId? 'Update trade' : 'Add trade'}</button>
+              <button type="button" onClick={()=>{setForm(emptyForm()); setEditingId(null);}} className="px-4 py-2 rounded-2xl border">Reset</button>
+              <button type="button" onClick={()=>{setForm(f=>({...f,notes: f.notes + " 
+Quick: review entry sizes"}))}} className="px-4 py-2 rounded-2xl border">Quick note</button>
+            </div>
+          </div>
+
+          <div className="bg-slate-50 p-3 rounded-2xl">
+            <h3 className="font-semibold mb-2">Derived</h3>
+            <p>Total estimated P&L: <strong>₹{computePnl(form).toFixed(2)}</strong></p>
+            <p>Estimated RR (heuristic): <strong>{computeRR(form).toFixed(2)}</strong></p>
+            <p>Auto-rating: <strong>{autoRate(form)}</strong></p>
+            <div className="mt-3 text-sm text-slate-600">Tip: create legs so that each row pairs an entry quantity with the exit quantity it was closed with. Use CSV export as backup.</div>
+          </div>
+        </div>
+      </form>
+
+      <section className="mb-6 grid md:grid-cols-3 gap-4">
+        <div className="p-4 bg-white rounded-2xl shadow space-y-2">
+          <h4 className="font-semibold">Key stats</h4>
+          <div className="grid grid-cols-2 gap-2">
+            <Stat label="Total P&L (₹)" value={stats.totalPnl.toFixed(2)} />
+            <Stat label="Win Rate" value={`${(stats.winRate*100).toFixed(1)}%`} />
+            <Stat label="Trades" value={stats.trades} />
+            <Stat label="Avg P&L" value={stats.avgPnl.toFixed(2)} />
+            <Stat label="Avg RR" value={stats.avgRr.toFixed(2)} />
+            <Stat label="Max DD" value={stats.maxDrawdown.toFixed(2)} />
+          </div>
+        </div>
+
+        <div className="p-4 bg-white rounded-2xl shadow">
+          <h4 className="font-semibold mb-2">Filters</h4>
+          <div className="flex gap-2 mb-2">
+            <input placeholder="Ticker" value={filter.ticker} onChange={e=>setFilter({...filter,ticker:e.target.value})} className="p-2 rounded border flex-1" />
+            <input type="date" value={filter.from} onChange={e=>setFilter({...filter,from:e.target.value})} className="p-2 rounded border" />
+            <input type="date" value={filter.to} onChange={e=>setFilter({...filter,to:e.target.value})} className="p-2 rounded border" />
+          </div>
+          <input placeholder="Search notes or category" value={query} onChange={e=>setQuery(e.target.value)} className="p-2 rounded border w-full" />
+        </div>
+
+        <div className="p-4 bg-white rounded-2xl shadow space-y-2">
+          <h4 className="font-semibold">Export / Import</h4>
+          <div className="flex gap-2">
+            <button onClick={exportCSV} className="px-3 py-2 rounded-2xl bg-emerald-600 text-white">Export CSV</button>
+            <label className="px-3 py-2 rounded-2xl border cursor-pointer">
+              Import CSV
+              <input type="file" accept=".csv,text/csv" onChange={e=>e.target.files && importCSV(e.target.files[0])} className="hidden" />
+            </label>
+            <button onClick={clearAll} className="px-3 py-2 rounded-2xl border">Clear</button>
+          </div>
+          <div className="text-xs text-slate-500 mt-2">CSV columns: id,date,ticker,side,legs,pnl,rr,rating,notes,category (legs stored as JSON)</div>
+        </div>
+      </section>
+
+      <section className="mb-6 grid md:grid-cols-2 gap-4">
+        <div className="bg-white rounded-2xl p-4 shadow h-72">
+          <h4 className="font-semibold mb-2">Equity curve</h4>
+          <ResponsiveContainer width="100%" height="85%">
+            <LineChart data={equityCurve(trades)}>
+              <CartesianGrid strokeDasharray="3 3" />
+              <XAxis dataKey="date" />
+              <YAxis />
+              <Tooltip />
+              <Line type="monotone" dataKey="equity" stroke="#8884d8" strokeWidth={2} dot={false} />
+            </LineChart>
+          </ResponsiveContainer>
+        </div>
+
+        <div className="bg-white rounded-2xl p-4 shadow h-72">
+          <h4 className="font-semibold mb-2">Win / Loss split</h4>
+          <ResponsiveContainer width="100%" height="85%">
+            <PieChart>
+              <Pie data={[{name:'Wins', value: stats.wins},{name:'Losses', value: stats.losses}]} dataKey="value" nameKey="name" outerRadius={80} label>
+                <Cell />
+                <Cell />
+              </Pie>
+              <Legend />
+              <Tooltip />
+            </PieChart>
+          </ResponsiveContainer>
+        </div>
+      </section>
+
+      <section>
+        <div className="mb-3 flex items-center justify-between">
+          <h3 className="text-xl font-semibold">Trades</h3>
+          <div className="text-sm text-slate-500">Showing {filtered.length} / {trades.length}</div>
+        </div>
+
+        <div className="space-y-3">
+          {filtered.map(t => (
+            <div key={t.id} className="bg-white rounded-2xl p-3 shadow flex items-start justify-between">
+              <div>
+                <div className="flex items-baseline gap-3">
+                  <div className="font-semibold text-lg">{t.ticker}</div>
+                  <div className="text-xs text-slate-500">{t.date} • {t.category}</div>
+                </div>
+
+                <div className="text-sm text-slate-600">{t.side} • Legs: {t.legs.length} • Total P&L ₹{Number(t.pnl).toFixed(2)}</div>
+
+                <div className="mt-2 text-sm whitespace-pre-wrap">{t.notes}</div>
+
+                <div className="mt-2 text-xs">
+                  {t.legs.map((leg, i) => (
+                    <div key={i}>Leg {i+1}: {leg.qty} @ {leg.entry} → {leg.exit} • P&L ₹{legPnl(t.side, leg).toFixed(2)}</div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex flex-col items-end gap-2">
+                <div className="text-sm">RR: <strong>{Number(t.rr).toFixed(2)}</strong></div>
+                <div className="text-sm">Rating: <strong>{t.rating}</strong></div>
+                <div className="flex gap-2 mt-1">
+                  <button onClick={()=>editTrade(t)} className="px-3 py-1 rounded border">Edit</button>
+                  <button onClick={()=>deleteTrade(t.id)} className="px-3 py-1 rounded border text-red-600">Delete</button>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <footer className="mt-8 text-xs text-slate-500">Made for scalpers & active traders — ask if you want Dhan broker integration or Telegram summaries.</footer>
+    </div>
+  );
+}
+
+/* ----------------- Helpers ----------------- */
+
+function deepClone(v){ return JSON.parse(JSON.stringify(v)); }
+
+function emptyForm(){
+  return { date: new Date().toISOString().slice(0,10), ticker: "", side: "Buy", legs: [{ entry: 0, exit: 0, qty: 0, note: "" }], notes: "", category: "Intraday" };
+}
+
+function legPnl(side, leg){
+  const e = Number(leg.entry)||0;
+  const x = Number(leg.exit)||0;
+  const q = Number(leg.qty)||0;
+  return ((side==='Buy') ? (x - e) : (e - x)) * q;
+}
+
+function computePnl(trade){
+  if(!trade || !trade.legs) return 0;
+  return trade.legs.reduce((s,leg)=> s + legPnl(trade.side, leg), 0);
+}
+
+function computeRR(trade){
+  // heuristic: total reward / total risk (risk measured as absolute adverse move on legs)
+  if(!trade || !trade.legs) return 0;
+  const totalReward = trade.legs.reduce((s,leg)=> s + Math.max(0, ((trade.side==='Buy') ? (leg.exit - leg.entry) : (leg.entry - leg.exit)) * leg.qty), 0);
+  const totalRisk = trade.legs.reduce((s,leg)=> s + Math.max(0.0001, Math.abs((leg.entry - leg.exit) * leg.qty)), 0); // avoid div0
+  return totalReward / totalRisk;
+}
+
+function autoRate(trade){
+  const pnl = computePnl(trade);
+  if (!trade || !trade.legs) return "—";
+  if (pnl > 5000) return "Excellent";
+  if (pnl > 1000) return "Good";
+  if (pnl > 0) return "Small Win";
+  if (pnl === 0) return "Break-even";
+  if (pnl > -1000) return "Small Loss";
+  return "Bad";
+}
+
+function computeStats(trades){
+  const wins = trades.filter(t=>computePnl(t)>0).length;
+  const losses = trades.filter(t=>computePnl(t)<0).length;
+  const totalPnl = trades.reduce((s,t)=>s+computePnl(t),0);
+  const avgPnl = trades.length ? totalPnl/trades.length : 0;
+  const avgRr = trades.length ? trades.reduce((s,t)=>s+computeRR(t),0)/trades.length : 0;
+  const winRate = trades.length ? wins/trades.length : 0;
+  const eq = equityCurve(trades).map(d=>d.equity);
+  let peak = -Infinity, maxDD = 0;
+  eq.forEach(v=>{ if(v>peak) peak=v; const dd = peak - v; if(dd>maxDD) maxDD=dd; });
+  return { wins, losses, totalPnl, avgPnl, avgRr, winRate, trades: trades.length, maxDrawdown: maxDD };
+}
+
+function equityCurve(trades){
+  const sorted = [...trades].sort((a,b)=>new Date(a.date)-new Date(b.date));
+  let equity = 0;
+  return sorted.map(t=>{ equity += computePnl(t); return { date: t.date, equity }; });
+}
+
+function safeCSV(v){
+  if (v === undefined || v === null) return "";
+  if (typeof v === 'object') v = JSON.stringify(v);
+  const s = String(v).replace(/\"/g, '""');
+  if (s.includes(",") || s.includes('
+')) return `"${s}"`;
+  return s;
+}
+
+function parseCSVLine(line){
+  const out = [];
+  let cur = "";
+  let inQuotes = false;
+  for (let i=0;i<line.length;i++){
+    const ch = line[i];
+    if (ch === '"') { inQuotes = !inQuotes; continue; }
+    if (ch === ',' && !inQuotes){ out.push(cur); cur = ""; continue; }
+    cur += ch;
+  }
+  out.push(cur);
+  return out.map(s=>s.trim());
+}
+
+function sampleData(){
+  return [
+    {
+      id: 't1', date: '2025-09-29', ticker: 'ADANIENT', side: 'Sell', legs: [ {entry:1036, exit:1019, qty:35, note:'part 1'} ], pnl: 0, rr:0, rating:'Small Loss', notes:'Sample', category:'Intraday'
+    },
+    {
+      id: 't2', date: '2025-09-25', ticker: 'TCS', side: 'Buy', legs: [ {entry:3000, exit:3040, qty:2, note:'breakout'} ], pnl: 0, rr:0, rating:'Good', notes:'Sample swing', category:'Swing'
+    }
+  ].map(t=> ({ ...t, pnl: computePnl(t), rr: computeRR(t) }));
+}
+
+/* ----------------- Small UI helpers ----------------- */
+function Stat({ label, value }){
+  return (
+    <div className="p-2 border rounded"> 
+      <div className="text-xs text-slate-500">{label}</div>
+      <div className="font-semibold">{value}</div>
+    </div>
+  );
+}
